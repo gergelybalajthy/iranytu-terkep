@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#1f2a33">
+<title>Iránytű térkép</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<style>
+  :root { --bg:#1f2a33; --panel:#263540; --txt:#e8eef2; --muted:#9fb0bc;
+          --tgt:#e5484d; --base:#3e8ed0; --sel:#f5a524; --ok:#46a758; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--txt);
+               font:15px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #app { display:flex; flex-direction:column; height:100%; }
+  #map { flex:1; min-height:0; }
+  #panel { background:var(--panel); padding:10px 10px calc(10px + env(safe-area-inset-bottom));
+           box-shadow:0 -2px 8px rgba(0,0,0,.35); }
+  .row { display:flex; gap:8px; align-items:center; margin-bottom:8px; }
+  .row:last-child { margin-bottom:0; }
+  button { flex:1; border:0; border-radius:8px; padding:11px 6px; font:inherit; font-weight:600;
+           color:#fff; background:#40525f; touch-action:manipulation; }
+  button:disabled { opacity:.4; }
+  button.tgt { background:var(--tgt); } button.base { background:var(--base); }
+  button.conn { background:var(--ok); } button.small { flex:0 0 auto; padding:11px 12px; }
+  #status { flex:1; font-size:13px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #status b { color:var(--txt); }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%; background:#777; margin-right:6px; }
+  .dot.on { background:var(--ok); }
+  input { flex:1; min-width:0; border:1px solid #4a5d6b; border-radius:8px; padding:10px; font:inherit;
+          background:#1b252d; color:var(--txt); }
+  #sel { font-size:13px; color:var(--muted); }
+  #sel b { color:var(--sel); font-variant-numeric:tabular-nums; }
+  #log { font-size:12px; color:var(--muted); min-height:1.3em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pin { width:22px; height:22px; border-radius:50% 50% 50% 0; transform:rotate(-45deg);
+         border:2px solid #fff; box-shadow:0 1px 4px rgba(0,0,0,.5); }
+  .pin span { display:block; transform:rotate(45deg); color:#fff; font:700 11px/18px system-ui; text-align:center; }
+  .me { width:16px; height:16px; border-radius:50%; background:#2f80ed; border:3px solid #fff;
+        box-shadow:0 0 0 2px rgba(47,128,237,.4); }
+  #warn { display:none; background:#5b2b2b; color:#ffd7d7; padding:8px 10px; font-size:13px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="warn"></div>
+  <div id="map"></div>
+  <div id="panel">
+    <div class="row">
+      <div id="status"><span class="dot" id="dot"></span><span id="statusTxt">Nincs kapcsolat</span></div>
+      <button class="conn small" id="btnConn">Csatlakozás</button>
+    </div>
+    <div class="row" id="sel">Koppints a térképre a pont kijelöléséhez.</div>
+    <div class="row">
+      <input id="coordIn" placeholder="48.1234, 20.1234  vagy  34U DU 12345 67890" autocomplete="off" spellcheck="false">
+      <button class="small" id="btnGo">Mutat</button>
+    </div>
+    <div class="row">
+      <button class="tgt" id="btnTarget" disabled>Küldés: CÉL</button>
+      <button class="base" id="btnBase" disabled>Küldés: BÁZIS</button>
+    </div>
+    <div class="row">
+      <button id="btnHere" disabled>Bázis = eszköz GPS</button>
+      <button id="btnQuery" disabled>Lekérdezés</button>
+      <button class="small" id="btnMe" title="Saját hely">◎</button>
+    </div>
+    <div id="log"></div>
+  </div>
+</div>
+
+<script>
+// --- Az ESP32_iranytu5 BLE-protokollja ---
+const SERVICE_UUID = '12345678-1234-1234-1234-123456789001';
+const CHAR_UUID    = '12345678-1234-1234-1234-123456789002';
+const NAME_PREFIX  = 'ESP32';
+
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+let device = null, chr = null, busy = false;
+let sel = null;           // kijelölt pont {lat, lon}
+let mgrsText = null;      // ha MGRS-t írtak be: ezt küldjük szó szerint
+
+// ---------------------------------------------------------------- térkép
+const last = JSON.parse(localStorage.getItem('view') || 'null');
+const map = L.map('map', { zoomControl:false }).setView(last ? [last.lat, last.lon] : [47.2, 19.4], last ? last.z : 7);
+L.control.zoom({ position:'topright' }).addTo(map);
+const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  { maxZoom:19, attribution:'&copy; OpenStreetMap' });
+const topo = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+  { maxZoom:17, subdomains:'abc', attribution:'&copy; OpenStreetMap, SRTM | &copy; OpenTopoMap (CC-BY-SA)' });
+(localStorage.getItem('layer') === 'topo' ? topo : osm).addTo(map);
+L.control.layers({ 'Utcatérkép':osm, 'Domborzat (topo)':topo }, null, { position:'topright' }).addTo(map);
+map.on('baselayerchange', e => localStorage.setItem('layer', e.layer === topo ? 'topo' : 'osm'));
+map.on('moveend', () => { const c = map.getCenter();
+  localStorage.setItem('view', JSON.stringify({ lat:c.lat, lon:c.lng, z:map.getZoom() })); });
+
+const pinIcon = (color, letter) => L.divIcon({ className:'', iconSize:[22,22], iconAnchor:[11,22],
+  html:`<div class="pin" style="background:${color}"><span>${letter}</span></div>` });
+const selMarker  = L.marker([0,0], { icon:pinIcon('var(--sel)', '+'), draggable:true });
+const tgtMarker  = L.marker([0,0], { icon:pinIcon('var(--tgt)', 'C') });
+const baseMarker = L.marker([0,0], { icon:pinIcon('var(--base)', 'B') });
+const meMarker   = L.marker([0,0], { icon:L.divIcon({ className:'', iconSize:[22,22], html:'<div class="me"></div>' }) });
+const meCircle   = L.circle([0,0], { radius:1, color:'#2f80ed', weight:1, fillOpacity:.1 });
+const line = L.polyline([], { color:'#f5a524', weight:2, dashArray:'6 6' });
+let me = null;
+
+map.on('click', e => setSel(e.latlng.lat, e.latlng.lng));
+selMarker.on('drag', e => { const p = e.target.getLatLng(); setSel(p.lat, p.lng, true); });
+
+function setSel(lat, lon, fromDrag) {
+  sel = { lat, lon }; mgrsText = null;
+  if (!fromDrag) selMarker.setLatLng([lat, lon]);
+  if (!map.hasLayer(selMarker)) selMarker.addTo(map);
+  showSel(); updateButtons();
+}
+function showSel() {
+  if (!sel) return;
+  let s = `Kijelölt pont: <b>${sel.lat.toFixed(6)}, ${sel.lon.toFixed(6)}</b>`;
+  if (mgrsText) s = `Kijelölt pont (MGRS): <b>${mgrsText}</b>`;
+  if (me) s += ` &nbsp;·&nbsp; ${fmtDist(map.distance([me.lat, me.lon], [sel.lat, sel.lon]))}`
+            + `, ${Math.round(bearing(me, sel))}°`;
+  $('sel').innerHTML = s;
+  line.setLatLngs(me ? [[me.lat, me.lon], [sel.lat, sel.lon]] : []);
+  if (me && !map.hasLayer(line)) line.addTo(map);
+}
+const fmtDist = m => m < 1000 ? `${Math.round(m)} m` : `${(m/1000).toFixed(m < 10000 ? 2 : 1)} km`;
+function bearing(a, b) {
+  const r = Math.PI/180, f1 = a.lat*r, f2 = b.lat*r, dl = (b.lon-a.lon)*r;
+  const y = Math.sin(dl)*Math.cos(f2), x = Math.cos(f1)*Math.sin(f2) - Math.sin(f1)*Math.cos(f2)*Math.cos(dl);
+  return (Math.atan2(y, x)/r + 360) % 360;
+}
+
+// ---------------------------------------------------------------- saját hely
+let watchId = null, firstFix = true;
+$('btnMe').onclick = () => {
+  if (me) { map.setView([me.lat, me.lon], Math.max(map.getZoom(), 15)); }
+  if (watchId !== null) return;
+  if (!navigator.geolocation) return log('A böngésző nem ad helyadatot.');
+  watchId = navigator.geolocation.watchPosition(p => {
+    me = { lat:p.coords.latitude, lon:p.coords.longitude };
+    meMarker.setLatLng([me.lat, me.lon]).addTo(map);
+    meCircle.setLatLng([me.lat, me.lon]).setRadius(p.coords.accuracy).addTo(map);
+    if (firstFix) { firstFix = false; map.setView([me.lat, me.lon], Math.max(map.getZoom(), 15)); }
+    showSel();
+  }, e => log('Helymeghatározás: ' + e.message), { enableHighAccuracy:true, maximumAge:5000 });
+};
+
+// ---------------------------------------------------------------- kézi bevitel
+$('btnGo').onclick = () => {
+  const t = $('coordIn').value.trim();
+  if (!t) return;
+  const m = t.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,; ]\s*(-?\d+(?:\.\d+)?)\s*$/);
+  if (m) {
+    const lat = +m[1], lon = +m[2];
+    if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return log('Érvénytelen koordináta.');
+    setSel(lat, lon); map.setView([lat, lon], Math.max(map.getZoom(), 15));
+    return;
+  }
+  if (/[a-z]/i.test(t)) {          // MGRS: az eszköz alakítja át, szó szerint küldjük
+    mgrsText = t.toUpperCase().replace(/\s+/g, ' ');
+    sel = null; map.removeLayer(selMarker); line.setLatLngs([]);
+    $('sel').innerHTML = `Kijelölt pont (MGRS): <b>${mgrsText}</b> – az eszköz számolja át`;
+    updateButtons();
+    return;
+  }
+  log('Nem értelmezhető. Példa: 48.1234, 20.1234');
+};
+$('coordIn').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnGo').click(); });
+
+// ---------------------------------------------------------------- BLE
+if (!navigator.bluetooth) {
+  $('warn').style.display = 'block';
+  $('warn').textContent = 'Ez a böngésző nem támogatja a Web Bluetooth-t. Androidon Chrome-ban nyisd meg (HTTPS-en).';
+  $('btnConn').disabled = true;
+}
+
+$('btnConn').onclick = async () => {
+  if (device && device.gatt.connected) { device.gatt.disconnect(); return; }
+  try {
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({
+        filters:[{ services:[SERVICE_UUID] }, { namePrefix:NAME_PREFIX }],
+        optionalServices:[SERVICE_UUID] });
+      device.addEventListener('gattserverdisconnected', onDisconnected);
+    }
+    await connect();
+  } catch (e) { if (e.name !== 'NotFoundError') log('Hiba: ' + e.message); }
+};
+
+async function connect() {
+  setStatus(false, 'Csatlakozás…');
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(SERVICE_UUID);
+  chr = await svc.getCharacteristic(CHAR_UUID);
+  setStatus(true, `<b>${device.name || 'ESP32'}</b> csatlakoztatva`);
+  updateButtons();
+  await query();
+}
+function onDisconnected() {
+  chr = null; setStatus(false, 'Kapcsolat bontva'); updateButtons();
+}
+function setStatus(on, html) {
+  $('dot').classList.toggle('on', on); $('statusTxt').innerHTML = html;
+  $('btnConn').textContent = on ? 'Bontás' : (device ? 'Újracsatlakozás' : 'Csatlakozás');
+}
+function updateButtons() {
+  const c = !!chr && !busy, p = !!sel || !!mgrsText;
+  $('btnTarget').disabled = !(c && p); $('btnBase').disabled = !(c && p);
+  $('btnHere').disabled = !c; $('btnQuery').disabled = !c;
+}
+
+async function send(cmd) {
+  if (!chr) return null;
+  busy = true; updateButtons();
+  try {
+    const data = enc.encode(cmd);
+    if (chr.writeValueWithResponse) await chr.writeValueWithResponse(data); else await chr.writeValue(data);
+    await new Promise(r => setTimeout(r, 400));       // a firmware a loop()-ban dolgozza fel
+    const reply = dec.decode(await chr.readValue());
+    log(`→ ${cmd}   ← ${reply}`);
+    return reply;
+  } catch (e) { log('Küldési hiba: ' + e.message); return null; }
+  finally { busy = false; updateButtons(); }
+}
+
+const coordStr = p => `${p.lat.toFixed(6)},${p.lon.toFixed(6)}`;
+const payload = () => mgrsText || coordStr(sel);
+
+$('btnTarget').onclick = async () => { const r = await send('Target:' + payload()); if (r) applyReply(r); };
+$('btnBase').onclick   = async () => { const r = await send('Base:' + payload());   if (r) applyReply(r); };
+$('btnHere').onclick   = async () => { const r = await send('Base:HERE');           if (r) applyReply(r); };
+$('btnQuery').onclick  = () => query();
+
+async function query() {
+  const r = await send('?');
+  if (!r) return;
+  const t = r.match(/T:(-?[\d.]+),(-?[\d.]+)/), b = r.match(/B:(-?[\d.]+),(-?[\d.]+)/);
+  if (t) placeDev(tgtMarker, +t[1], +t[2], 'Cél');
+  if (b) placeDev(baseMarker, +b[1], +b[2], 'Bázis');
+  const fix = /FIX:1/.test(r);
+  setStatus(true, `<b>${device.name || 'ESP32'}</b> · GPS ${fix ? 'fix van' : 'nincs fix'}`);
+}
+function applyReply(r) {
+  const m = r.match(/^OK (Target|Base) (-?[\d.]+),(-?[\d.]+)/);
+  if (!m) return;
+  if (m[1] === 'Target') placeDev(tgtMarker, +m[2], +m[3], 'Cél');
+  else placeDev(baseMarker, +m[2], +m[3], 'Bázis');
+}
+function placeDev(marker, lat, lon, label) {
+  if (lat === 0 && lon === 0) { map.removeLayer(marker); return; }
+  marker.setLatLng([lat, lon]).bindTooltip(`${label}: ${lat.toFixed(6)}, ${lon.toFixed(6)}`).addTo(map);
+}
+
+function log(t) { $('log').textContent = t; }
+</script>
+</body>
+</html>

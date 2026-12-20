@@ -1,0 +1,13 @@
+{
+  "name": "Iránytű térkép",
+  "short_name": "Iránytű",
+  "description": "Célpont és bázis küldése az ESP32 GPS-iránykeresőre BLE-n",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#1f2a33",
+  "theme_color": "#1f2a33",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
