@@ -88,13 +88,26 @@ let mgrsText = null;      // ha MGRS-t írtak be: ezt küldjük szó szerint
 const last = JSON.parse(localStorage.getItem('view') || 'null');
 const map = L.map('map', { zoomControl:false }).setView(last ? [last.lat, last.lon] : [47.2, 19.4], last ? last.z : 7);
 L.control.zoom({ position:'topright' }).addTo(map);
-const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-  { maxZoom:19, attribution:'&copy; OpenStreetMap' });
-const topo = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
-  { maxZoom:17, subdomains:'abc', attribution:'&copy; OpenStreetMap, SRTM | &copy; OpenTopoMap (CC-BY-SA)' });
-(localStorage.getItem('layer') === 'topo' ? topo : osm).addTo(map);
-L.control.layers({ 'Utcatérkép':osm, 'Domborzat (topo)':topo }, null, { position:'topright' }).addTo(map);
-map.on('baselayerchange', e => localStorage.setItem('layer', e.layer === topo ? 'topo' : 'osm'));
+const RP = { referrerPolicy:'strict-origin-when-cross-origin' };
+const layers = {
+  carto: ['Utcatérkép', L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+    { ...RP, maxZoom:20, subdomains:'abcd',
+      attribution:'&copy; OpenStreetMap közreműködők &copy; CARTO' })],
+  topo:  ['Domborzat (topo)', L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+    { ...RP, maxZoom:17, subdomains:'abc',
+      attribution:'&copy; OpenStreetMap, SRTM | &copy; OpenTopoMap (CC-BY-SA)' })],
+  sat:   ['Műholdkép', L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    { ...RP, maxZoom:19, attribution:'Képek &copy; Esri, Maxar, Earthstar Geographics' })],
+  osm:   ['OpenStreetMap (eredeti)', L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    { ...RP, maxZoom:19, attribution:'&copy; OpenStreetMap közreműködők' })],
+};
+const saved = layers[localStorage.getItem('layer2')] ? localStorage.getItem('layer2') : 'carto';
+layers[saved][1].addTo(map);
+L.control.layers(Object.fromEntries(Object.values(layers)), null, { position:'topright' }).addTo(map);
+map.on('baselayerchange', e => {
+  const k = Object.keys(layers).find(k => layers[k][1] === e.layer);
+  if (k) localStorage.setItem('layer2', k);
+});
 map.on('moveend', () => { const c = map.getCenter();
   localStorage.setItem('view', JSON.stringify({ lat:c.lat, lon:c.lng, z:map.getZoom() })); });
 
