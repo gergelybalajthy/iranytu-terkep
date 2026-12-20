@@ -42,6 +42,11 @@
   .pin span { display:block; transform:rotate(45deg); color:#fff; font:700 11px/18px system-ui; text-align:center; }
   .me { width:16px; height:16px; border-radius:50%; background:#2f80ed; border:3px solid #fff;
         box-shadow:0 0 0 2px rgba(47,128,237,.4); }
+  #results { margin:-2px 0 8px; max-height:38vh; overflow-y:auto; border-radius:8px; }
+  #results:empty { display:none; }
+  #results div { padding:9px 10px; background:#1b252d; border-bottom:1px solid #33444f; font-size:13px; cursor:pointer; }
+  #results div:active { background:#33444f; }
+  #results div small { display:block; color:var(--muted); }
   #warn { display:none; background:#5b2b2b; color:#ffd7d7; padding:8px 10px; font-size:13px; }
 </style>
 </head>
@@ -56,9 +61,11 @@
     </div>
     <div class="row" id="sel">Koppints a térképre a pont kijelöléséhez.</div>
     <div class="row">
-      <input id="coordIn" placeholder="48.1234, 20.1234  vagy  34U DU 12345 67890" autocomplete="off" spellcheck="false">
-      <button class="small" id="btnGo">Mutat</button>
+      <input id="coordIn" type="search" enterkeyhint="search"
+             placeholder="Hely keresése, 48.1234, 20.1234 vagy 34U DU 12345 67890" autocomplete="off" spellcheck="false">
+      <button class="small" id="btnGo">Keres</button>
     </div>
+    <div id="results"></div>
     <div class="row">
       <button class="tgt" id="btnTarget" disabled>Küldés: CÉL</button>
       <button class="base" id="btnBase" disabled>Küldés: BÁZIS</button>
@@ -171,19 +178,68 @@ $('btnGo').onclick = () => {
   if (m) {
     const lat = +m[1], lon = +m[2];
     if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return log('Érvénytelen koordináta.');
+    $('results').innerHTML = '';
     setSel(lat, lon); map.setView([lat, lon], Math.max(map.getZoom(), 15));
     return;
   }
-  if (/[a-z]/i.test(t)) {          // MGRS: az eszköz alakítja át, szó szerint küldjük
+  // MGRS (pl. 34U DU 12345 67890 / 34UDU1234567890): az eszköz alakítja át, szó szerint küldjük
+  if (/^\d{1,2}\s*[C-HJ-NP-X]\s*[A-HJ-NP-Z]{2}\s*\d{0,5}\s*\d{0,5}$/i.test(t)) {
+    $('results').innerHTML = '';
     mgrsText = t.toUpperCase().replace(/\s+/g, ' ');
     sel = null; map.removeLayer(selMarker); line.setLatLngs([]);
     $('sel').innerHTML = `Kijelölt pont (MGRS): <b>${mgrsText}</b> – az eszköz számolja át`;
     updateButtons();
     return;
   }
-  log('Nem értelmezhető. Példa: 48.1234, 20.1234');
+  searchPlace(t);                 // minden más: helynév-keresés
 };
-$('coordIn').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnGo').click(); });
+$('coordIn').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('btnGo').click(); } });
+$('coordIn').addEventListener('search', () => { if (!$('coordIn').value) $('results').innerHTML = ''; });
+
+// ---------------------------------------------------------------- helykeresés
+// Nominatim (OSM), hiba esetén Photon. Csak gombnyomásra keres (Nominatim-szabály: max. 1 kérés/s).
+async function searchPlace(q) {
+  const box = $('results');
+  box.innerHTML = '<div>Keresés…</div>';
+  const c = map.getCenter();
+  let list = [];
+  try {
+    const u = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=8&accept-language=hu&q='
+            + encodeURIComponent(q);
+    const r = await fetch(u);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    list = (await r.json()).map(x => {
+      const parts = x.display_name.split(', ');
+      return { lat:+x.lat, lon:+x.lon, name:parts[0], desc:parts.slice(1).join(', ') };
+    });
+  } catch (e) {
+    try {
+      const u = `https://photon.komoot.io/api/?limit=8&lat=${c.lat}&lon=${c.lng}&q=` + encodeURIComponent(q);
+      const r = await fetch(u);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      list = (await r.json()).features.map(f => {
+        const p = f.properties;
+        return { lat:f.geometry.coordinates[1], lon:f.geometry.coordinates[0], name:p.name || p.street || q,
+                 desc:[p.street && p.housenumber ? p.street + ' ' + p.housenumber : null, p.city, p.county, p.country]
+                      .filter(Boolean).join(', ') };
+      });
+    } catch (e2) { box.innerHTML = ''; return log('A keresés nem sikerült: ' + e2.message); }
+  }
+  box.innerHTML = '';
+  if (!list.length) { box.innerHTML = '<div>Nincs találat.</div>'; return; }
+  for (const it of list) {
+    const d = document.createElement('div');
+    d.textContent = it.name;
+    const s = document.createElement('small'); s.textContent = it.desc; d.appendChild(s);
+    d.onclick = () => {
+      box.innerHTML = '';
+      $('coordIn').blur();
+      setSel(it.lat, it.lon);
+      map.setView([it.lat, it.lon], Math.max(map.getZoom(), 16));
+    };
+    box.appendChild(d);
+  }
+}
 
 // ---------------------------------------------------------------- BLE
 if (!navigator.bluetooth) {
